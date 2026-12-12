@@ -42,6 +42,7 @@ _bootstrap()
 import psutil
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import syswatch_drives as drives
 import syswatch_sensors as sensors
 import syswatch_config
 import syswatch_known_devices as known_devices
@@ -292,6 +293,8 @@ def _print_report(as_json):
     storage_temp = sensors.storage_temp()
     voltage      = m._voltage()   if is_pi else None
     throttled    = m._throttled() if is_pi else None
+    fan_list     = sensors.fans()
+    drive_list   = drives.drive_health()
 
     watchdog = ServiceWatchdogThread()
     services = []
@@ -335,6 +338,11 @@ def _print_report(as_json):
             "storage_temp_c": storage_temp,
             "core_volts":    voltage,
             "throttled":     throttled,
+            # [] when the machine has no fan / no drive; absent values inside
+            # a fan or drive entry are simply missing keys.
+            "fans": [{"name": f["name"], "chip": f["chip"], "rpm": f["rpm"],
+                      "pwm_pct": f["pwm_pct"]} for f in fan_list],
+            "drives": drive_list,
             "scan_mode":     settings.SCAN_MODE,
             "scan_network_trusted":    network_trusted,
             # Pre-1.4 name for the same field, kept for existing consumers.
@@ -363,6 +371,8 @@ def _print_report(as_json):
     gpu_suffix = f" ({gpu_info['vendor']})" if gpu_info else ""
     print(f"GPU temp:     {fmt(gpu_temp, ' °C')}{gpu_suffix}")
     print(f"Storage temp: {fmt(storage_temp, ' °C')}")
+    for f in fan_list:  # no line at all on a machine without a fan
+        print(f"{('Fan ' + f['name']).rstrip() + ':':<14}{sensors.fan_text(f)}")
     if settings.SCAN_MODE == "trusted":
         if network_trusted:
             scan_line = "trusted — this network is trusted for scanning (sweep active)"
@@ -399,6 +409,18 @@ def _print_report(as_json):
         else:
             print(f"Disk {mount:<7} {fmtb(fs['used'])}/{fmtb(fs['total'])}"
                   f"  ({fs['pct']:.1f}% used)")
+    for d in drive_list:
+        health = d.get("health")
+        if health == "WARNING":
+            h_txt = "WARNING" + (f" ({'; '.join(d['reasons'])})" if d.get("reasons") else "")
+        elif health == "OK":
+            h_txt = "OK"
+        else:
+            h_txt = "no health data"
+        print(f"Drive {drives.drive_title(d)}: {h_txt}")
+        fields = drives.detail_fields(d, fmtb)
+        if fields:
+            print("              " + ", ".join(f"{lbl} {txt}" for lbl, txt, _ in fields))
 
 
 def _cli_trust_all_devices():

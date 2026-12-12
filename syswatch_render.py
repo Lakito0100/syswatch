@@ -11,6 +11,7 @@ import time
 from datetime import datetime as _dt
 
 import syswatch_asciichart as asciichartpy  # vendored, see the file header
+import syswatch_drives as drives
 import syswatch_sensors as sensors
 import syswatch_trusted_networks as trusted_networks
 from syswatch_state import NUM_CORES, _alerts, _dead_threads, _note, settings
@@ -362,6 +363,8 @@ class FullRenderer:
             rows.append("gpu_temp")
         if snap.get("storage_temp") is not None:
             rows.append("storage_temp")
+        # One row per fan; none at all on a machine without one (like BATT).
+        rows.extend(("fan", i) for i in range(len(snap.get("fans") or [])))
         rows.append("freq")
         if is_pi:
             rows.append("throt")
@@ -386,18 +389,27 @@ class FullRenderer:
             "gpu_temp":     "gpu_temp",
             "storage_temp": "storage_temp",
         }
+        fan_list = snap.get("fans") or []
+        # Capped so one verbose fan*_label can't widen the shared label
+        # column and squeeze every temperature bar.
+        fan_labels = [("FAN " + str(f.get("name") or "")).rstrip()[:16] for f in fan_list]
         temp_row_keys = [k for k in self._temp_rows(snap) if k in temp_labels]
         # Size the label column to the longest label actually shown this frame
         # (e.g. "GPU TEMP (NVIDIA)") instead of a fixed 13 — a fixed width let
         # the bar start before the label text ended, overwriting it. Capped so
         # a narrow panel still leaves room for the bar and value.
         lw = 13
-        if temp_row_keys:
-            lw = max(lw, max(len(temp_labels[k]) for k in temp_row_keys) + 1)
+        shown = [temp_labels[k] for k in temp_row_keys] + fan_labels
+        if shown:
+            lw = max(lw, max(len(t) for t in shown) + 1)
         lw = min(lw, max(13, w - 12))
         for key in self._temp_rows(snap):
             if row >= y + h:
                 break
+            if isinstance(key, tuple) and key[0] == "fan":
+                self._draw_fan_row(row, x, w, lw, fan_labels[key[1]], fan_list[key[1]])
+                row += 1
+                continue
             if key == "freq":
                 freq  = snap.get("cpu_freq")
                 volt  = snap.get("voltage")
@@ -441,6 +453,27 @@ class FullRenderer:
             else:
                 self._add(row, x + lw, "░" * bw2 + " N/A", cp(CP_DIM))
             row += 1
+
+    def _draw_fan_row(self, row, x, w, lw, label, fan):
+        """'FAN 1        [████░░░░]  2473 rpm  45%' — the bar is the PWM duty,
+        drawn only when the chip exposes one; 0 rpm reads '0 rpm (idle)'."""
+        rpm = fan.get("rpm") or 0
+        pct = fan.get("pwm_pct")
+        val = "0 rpm (idle)" if rpm == 0 else f"{rpm} rpm"
+        if pct is not None:
+            val += f" {pct:3d}%"
+        # The reading wins over the label when the panel is narrow.
+        lw = max(0, min(lw, w - len(val) - 1))
+        self._add(row, x, f"{label[:max(0, lw - 1)]:<{lw}}", cp(CP_SECONDARY))
+        c  = cp(CP_DIM) if rpm == 0 else cp(CP_PRIMARY)
+        bw = w - lw - len(val) - 1
+        if pct is not None and bw >= 4:
+            self._bar(row, x + lw, pct, bw)
+            self._add(row, x + lw + bw, " " + val, c)
+        else:
+            # No duty to show: line the rpm up with fans that have one.
+            vx = x + w - len(val) - 1 - (0 if pct is not None else 5)
+            self._add(row, max(x + lw, vx), val, c)
 
     def _draw_network_sys(self, y, x, h, w, snap, hist):
         self._label(y, x, "NETWORK", w)
@@ -554,7 +587,11 @@ class FullRenderer:
         cpu_y = cy
         mem_y = cy + cpu_h
         temp_rows_needed = 1 + len(self._temp_rows(snap))  # +1 for the panel header
-        temp_h = min(temp_rows_needed, max(3, ch * 27 // 100))
+        # Fans add rows; let the panel take what PROCESSES can spare beyond its
+        # header + top_n rows, but never less than the old 27% share.
+        temp_h = min(temp_rows_needed,
+                     max(3, ch * 27 // 100,
+                         ch - 2 * min(5, ch * 23 // 100) - (settings.TOP_N + 1)))
         net_h  = min(5, ch * 23 // 100)
         disk_h = min(5, ch * 23 // 100)
         proc_h = ch - temp_h - net_h - disk_h
@@ -1011,6 +1048,7 @@ class FullRenderer:
             else:
                 self._add(row, half, "WRITTEN (this boot):    N/A", cp(CP_DIM))
             row += 1
+        row = self._draw_drive_health(row, cy + ch, W, snap.get("drives"))
         if row < cy + ch:
             self._label(row, 0, "FILESYSTEM USAGE")
             row += 1
@@ -1061,6 +1099,62 @@ class FullRenderer:
                 self._add(row, 0,
                           "I/O stats unavailable (no /sys/block/<device>/stat)",
                           cp(CP_MUTED))
+
+    def _flow(self, row, end, W, segments, indent=2, start=0):
+        """Write (text, attr) segments left to right, two spaces apart,
+        starting at column `start` and wrapping onto a new line at column
+        `indent` when the next one doesn't fit. Returns the row after the
+        last one used."""
+        col = start
+        for text, attr in segments:
+            if col > start and col + 2 + len(text) > W:
+                row += 1
+                col = indent
+                start = indent
+            elif col > start:
+                col += 2
+            if row >= end:
+                return row
+            self._add(row, col, text[:max(0, W - col)], attr)
+            col += len(text)
+        return row + 1
+
+    def _draw_drive_health(self, row, end, W, drive_list):
+        """Per-drive SSD health (see syswatch_drives): name, health and model
+        on one line, then only the values that exist, wrapped to the width.
+        Nothing at all when no drive was found."""
+        if not drive_list or row >= end:
+            return row
+        self._label(row, 0, "DRIVE HEALTH")
+        row += 1
+        levels = {"ok": cp(CP_GOOD), "warn": cp(CP_WARN),
+                  "crit": cp(CP_CRITICAL, bold=True), None: cp(CP_PRIMARY)}
+        for d in drive_list:
+            if row >= end:
+                break
+            health = d.get("health")
+            if health == "OK":
+                h_seg = ("OK", cp(CP_GOOD, bold=True))
+            elif health == "WARNING":
+                why = "; ".join(d.get("reasons") or [])
+                h_seg = ("WARNING" + (f" ({why})" if why else ""),
+                         cp(CP_WARN, bold=True))
+            else:
+                h_seg = ("no health data", cp(CP_MUTED))
+            name  = d.get("block") or d.get("name") or "?"
+            model = (d.get("model") or "").strip()
+            if d.get("firmware"):
+                model += f" (fw {d['firmware']})"
+            line1 = [(name, cp(CP_SECONDARY, bold=True)), h_seg]
+            if model:
+                line1.append((model, cp(CP_PRIMARY)))
+            row = self._flow(row, end, W, line1)
+            fields = drives.detail_fields(d, fmtb)
+            if fields and row < end:
+                row = self._flow(row, end, W,
+                                 [(f"{lbl} {txt}", levels[lvl]) for lbl, txt, lvl in fields],
+                                 indent=2, start=2)
+        return row
 
     # ── Tab 6: BACKUP ─────────────────────────────────────────────────────────
 
@@ -1299,7 +1393,9 @@ class FullRenderer:
                         continue
                     parts = line.split(",")
                     # 5 cols = pre-1.1.0 (no voltage); 6 = 1.1.x (+voltage);
-                    # 8 = 1.2.0 (+gpu_temp, +storage_temp); 9 = current (+battery_pct).
+                    # 8 = 1.2.0 (+gpu_temp, +storage_temp); 9 = up to 1.4 (+battery_pct);
+                    # 13 = 1.5.0+ (+fan_rpm, +fan_pwm_pct, +ssd_percent_used,
+                    # +ssd_warning).
                     if len(parts) < 5:
                         continue
                     try:
@@ -1316,6 +1412,8 @@ class FullRenderer:
                         "gpu_temp":      self._col(parts, 6),
                         "storage_temp":  self._col(parts, 7),
                         "battery_pct":   self._col(parts, 8),
+                        "fan_rpm":       self._col(parts, 9),
+                        "ssd_used":      self._col(parts, 11),
                     })
         except FileNotFoundError:
             # No metrics.csv yet (logger not installed/started) — the tab
@@ -1427,6 +1525,8 @@ class FullRenderer:
             ("GPU °C",    "gpu_temp",     "gpu_temp"),
             ("SSD °C",    "storage_temp", "storage_temp"),
             ("BATT %",    "battery_pct",  "battery_pct"),
+            ("FAN rpm",   "fan_rpm",      None),
+            ("SSD USED %", "ssd_used",    None),
         ]
 
         # Charts that actually have data in this window; scrolling steps
