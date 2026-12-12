@@ -354,7 +354,7 @@ def fans():
     for i, f in enumerate(found):
         if names[i] in clashing:
             names[i] = f"{f['chip']} {names[i] or f['index']}"
-    for f, n in zip(found, names):
+    for f, n in zip(found, names, strict=True):
         f["name"] = n
     return found
 

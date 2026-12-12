@@ -93,6 +93,16 @@ def _kelvin_to_c(k):
 
 # ── sysfs ────────────────────────────────────────────────────────────────────
 
+def _milli_c(path):
+    """A hwmon millidegree attribute as °C, or None if absent or absurd
+    (unset NVMe sensors report thresholds like 65261.85 °C)."""
+    v = sensors.read_sysfs_int(path)
+    if v is None:
+        return None
+    c = v / 1000.0
+    return round(c, 1) if -40 < c < 200 else None
+
+
 def _hwmon_temp(hwmon_dirs):
     """(temp, max, crit, alarm) in °C from the first hwmon that has a
     temperature, preferring the input labelled "Composite" (NVMe). Values the
@@ -109,22 +119,14 @@ def _hwmon_temp(hwmon_dirs):
                 chosen = inp
                 break
         base = chosen[:-len("_input")]
-
-        def milli(suffix):
-            v = sensors.read_sysfs_int(base + suffix)
-            if v is None:
-                return None
-            c = v / 1000.0
-            return round(c, 1) if -40 < c < 200 else None
-
-        temp = milli("_input")
+        temp = _milli_c(base + "_input")
         if temp is None:
             continue
         alarms = [sensors.read_sysfs_int(base + s)
                   for s in ("_alarm", "_max_alarm", "_crit_alarm")]
         alarm = any(a for a in alarms if a is not None) if any(
             a is not None for a in alarms) else None
-        return temp, milli("_max"), milli("_crit"), alarm
+        return temp, _milli_c(base + "_max"), _milli_c(base + "_crit"), alarm
     return None, None, None, None
 
 
@@ -231,7 +233,7 @@ def _udisks_objects():
             entry = drives.setdefault(path, {"blocks": []})
             entry.update({k: v for k, v in ifaces.items()
                           if k in (_IFACE_DRIVE, _IFACE_NVME, _IFACE_ATA)})
-    for path, ifaces in objs.items():
+    for ifaces in objs.values():
         if not isinstance(ifaces, dict):
             continue
         blk = ifaces.get(_IFACE_BLOCK)

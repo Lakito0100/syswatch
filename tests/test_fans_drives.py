@@ -246,12 +246,11 @@ class BusctlInvocationTests(unittest.TestCase):
             subprocess.TimeoutExpired("busctl", 7),
         ]
         for o in outcomes:
-            def fake_run(cmd, _o=o, **kw):
-                if isinstance(_o, Exception):
-                    raise _o
-                return _o
-            with mock.patch.object(drives.shutil, "which", return_value="/usr/bin/busctl"), \
-                 mock.patch.object(drives.subprocess, "run", side_effect=fake_run):
+            # An exception as side_effect is raised; otherwise return_value.
+            run = (mock.patch.object(drives.subprocess, "run", side_effect=o)
+                   if isinstance(o, Exception) else
+                   mock.patch.object(drives.subprocess, "run", return_value=o))
+            with mock.patch.object(drives.shutil, "which", return_value="/usr/bin/busctl"), run:
                 self.assertIsNone(drives._busctl("call"))
         with mock.patch.object(drives.shutil, "which", return_value=None):
             self.assertIsNone(drives._busctl("call"))
