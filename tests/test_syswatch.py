@@ -618,6 +618,57 @@ class RenderTests(unittest.TestCase):
         self.assertEqual(len(renderer._load_history()), len(first) + 1)
 
 
+    def test_history_appends_are_parsed_incrementally(self):
+        self._write_history()
+        renderer = rnd.FullRenderer(helpers.FakeWin(24, 80), self.tabs)
+        first = renderer._load_history()
+        now = datetime.now()
+        # A line still being written (no newline yet) isn't read half-way...
+        with open(self.csv, "a") as f:
+            f.write(f"{now:%Y-%m-%dT%H:%M:%S},1,2,3")
+        renderer._hist_cache = (0.0,) + renderer._hist_cache[1:]
+        self.assertEqual(len(renderer._load_history()), len(first))
+        # ...and is read exactly once when it's complete; only the new bytes.
+        with open(self.csv, "a") as f:
+            f.write(",4,,,,,2000,50,7,0\n")
+        renderer._hist_cache = (0.0,) + renderer._hist_cache[1:]
+        reads = []
+        real_read = rnd.FullRenderer._read_complete_lines
+        with mock.patch.object(rnd.FullRenderer, "_read_complete_lines",
+                               side_effect=lambda p, o: reads.append(o) or real_read(p, o)):
+            rows = renderer._load_history()
+        self.assertEqual(len(rows), len(first) + 1)
+        self.assertGreater(reads[0], 0)
+        self.assertEqual((rows[-1]["fan_rpm"], rows[-1]["ssd_used"]), (2000.0, 7.0))
+        self.assertEqual(rows, sorted(rows, key=lambda r: r["t"]))
+        # A trim replaces the file (new inode): read from scratch.
+        os.replace(self.csv, self.csv + ".old")
+        with open(self.csv, "w") as f:
+            f.write(f"{now:%Y-%m-%dT%H:%M:%S},1,2,3,4\n")
+        renderer._hist_cache = (0.0,) + renderer._hist_cache[1:]
+        self.assertEqual(len(renderer._load_history()), 1)
+
+    def test_history_series_is_cached_between_frames(self):
+        self._write_history()
+        renderer = rnd.FullRenderer(helpers.FakeWin(40, 120), self.tabs)
+        tab = [t for t, _ in self.tabs].index("history") + 1
+        calls = []
+        real = renderer._history_series
+        renderer._history_series = lambda *a: calls.append(a[1]) or real(*a)
+        for _ in range(5):
+            renderer.render(tab, {}, "", "normal", "", 4, 0)   # 30 days
+        self.assertEqual(len(calls), 1)
+        # Same picture as computing it fresh.
+        c = renderer._series_cache
+        self.assertEqual(c["series"]["charts"][0]["values"][:5],
+                         real(c["rows"], 2592000, 108, c["now_ts"])["charts"][0]["values"][:5])
+        renderer.render(tab, {}, "", "normal", "", 0, 0)       # 1 hour: new window
+        self.assertEqual(calls, [2592000, 3600])
+        renderer._series_cache["now_ts"] -= 3600               # time moved on
+        renderer.render(tab, {}, "", "normal", "", 0, 0)
+        self.assertEqual(len(calls), 3)
+
+
 class CliTests(unittest.TestCase):
     """End-to-end: the real entry point, as a subprocess, in a throwaway HOME."""
 

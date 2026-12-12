@@ -30,6 +30,35 @@ class TrimTests(unittest.TestCase):
             self.assertEqual(f.readlines(), rows[2:])
         self.assertEqual([n for n in os.listdir(self.tmp.name) if ".tmp" in n], [])
 
+    def test_rewrites_only_a_day_past_retention(self):
+        # Rows 30.5 days old are past retention but within the day of slack:
+        # no rewrite (it used to happen every hour once the history was full).
+        rows = self._rows([30.5, 10])
+        with open(self.csv, "w") as f:
+            f.writelines(rows)
+        before = os.stat(self.csv).st_ino
+        self.assertFalse(logger._trim(self.csv, days=30))
+        self.assertEqual(os.stat(self.csv).st_ino, before)
+        # Once the oldest row is more than a day past it, everything older
+        # than retention goes in one rewrite.
+        rows = self._rows([31.5, 30.5, 10])
+        with open(self.csv, "w") as f:
+            f.writelines(rows)
+        self.assertTrue(logger._trim(self.csv, days=30))
+        with open(self.csv) as f:
+            self.assertEqual(f.readlines(), rows[2:])
+
+    def test_junk_at_the_top_still_trims(self):
+        rows = ["garbage\n"] + self._rows([40, 1])
+        with open(self.csv, "w") as f:
+            f.writelines(rows)
+        self.assertTrue(logger._trim(self.csv, days=30))
+        with open(self.csv) as f:
+            self.assertEqual(f.readlines(), rows[2:])
+
+    def test_missing_file_is_not_an_error(self):
+        self.assertFalse(logger._trim(os.path.join(self.tmp.name, "none.csv")))
+
     def test_untouched_when_nothing_expired(self):
         rows = self._rows([2, 1])
         with open(self.csv, "w") as f:

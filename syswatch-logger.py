@@ -89,12 +89,38 @@ def _check_disk_alert(log_dir, pct, thresh_pair, prev_level):
     return level
 
 
-_TRIM_INTERVAL = 3600.0  # seconds between retention trims
+_TRIM_INTERVAL = 3600.0  # seconds between retention checks (cheap: first row only)
+# Rows may outlive retention_days by up to this much before the file is
+# rewritten. Trimming rewrites the whole CSV, so doing it as soon as any row
+# expired meant a full rewrite every hour once the history was full — on a Pi
+# at a 30 s interval that was ~5 MB/h of SD-card writes against ~7 KB/h of
+# actual new rows. With a day of slack it happens once a day.
+_TRIM_SLACK = 86400.0
 
 
-def _trim(csv_path, days=30):
+def _oldest_row_ts(csv_path, max_lines=100):
+    """Timestamp of the first parseable row, or None (empty file, or only
+    junk at the top — then the full trim below cleans it up)."""
+    with open(csv_path) as f:
+        for i, line in enumerate(f):
+            if i >= max_lines:
+                break
+            try:
+                return _dt.fromisoformat(line.split(",", 1)[0].strip()).timestamp()
+            except ValueError:
+                continue
+    return None
+
+
+def _trim(csv_path, days=30, slack=_TRIM_SLACK):
+    """Drop rows older than `days`, but only once the oldest row is more than
+    `slack` seconds past that — so the rewrite happens about once a day, not
+    on every call. Returns True if the file was rewritten."""
     try:
         cutoff = time.time() - days * 86400
+        oldest = _oldest_row_ts(csv_path)
+        if oldest is not None and oldest >= cutoff - slack:
+            return False
         with open(csv_path) as f:
             lines = f.readlines()
         keep_from = len(lines)  # default: remove all if nothing is fresh
@@ -114,8 +140,12 @@ def _trim(csv_path, days=30):
             # reads it concurrently) saw a truncated or empty file, and a crash
             # or power loss mid-write lost the whole history.
             syswatch_files.write_atomic(csv_path, "".join(lines[keep_from:]).encode())
+            return True
+    except FileNotFoundError:
+        pass  # nothing logged yet
     except Exception as e:
         sensors.note_error("_trim", e)
+    return False
 
 
 def main():
@@ -167,9 +197,8 @@ def main():
 
     temp_alert_level = 0
     disk_alert_level = 0
-    # Trimming reads and rewrites the whole CSV; once per sample was wasteful
-    # with a short --interval (a month at 1s is millions of lines, re-read
-    # every second). Retention is in days, so trimming hourly is plenty.
+    # Checked hourly; _trim() itself only rewrites the file about once a day
+    # (see _TRIM_SLACK).
     last_trim = None
 
     while True:

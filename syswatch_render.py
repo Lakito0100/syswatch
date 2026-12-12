@@ -2,6 +2,7 @@
 """syswatch_render — everything that draws: colours, formatting helpers,
 sparklines and FullRenderer (one _render_* method per tab)."""
 
+import bisect
 import collections
 import curses
 import math
@@ -123,6 +124,8 @@ class FullRenderer:
         win.timeout(100)
         win.keypad(True)
         self._hist_cache = None  # (checked_at: float, rows: list, file_sig)
+        self._hist_offset = None  # bytes of metrics.csv parsed so far (complete lines)
+        self._series_cache = None  # see _history_series_cached()
         self.dialog_complete = False  # last confirm dialog was drawn in full
         self.hist_scroll_max = 0  # highest valid Tab 7 scroll offset (charts)
 
@@ -1366,85 +1369,228 @@ class FullRenderer:
         except Exception:
             return None
 
+    def _parse_history_lines(self, lines):
+        rows = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            parts = line.split(",")
+            # 5 cols = pre-1.1.0 (no voltage); 6 = 1.1.x (+voltage);
+            # 8 = 1.2.0 (+gpu_temp, +storage_temp); 9 = up to 1.4 (+battery_pct);
+            # 13 = 1.5.0+ (+fan_rpm, +fan_pwm_pct, +ssd_percent_used,
+            # +ssd_warning).
+            if len(parts) < 5:
+                continue
+            try:
+                ts = _dt.fromisoformat(parts[0])
+            except Exception:
+                continue
+            rows.append({
+                "ts":            ts,
+                "t":             ts.timestamp(),  # once here, not per frame
+                "cpu_pct":       self._col(parts, 1),
+                "ram_pct":       self._col(parts, 2),
+                "cpu_temp":      self._col(parts, 3),
+                "disk_pct":      self._col(parts, 4),
+                "voltage":       self._col(parts, 5),
+                "gpu_temp":      self._col(parts, 6),
+                "storage_temp":  self._col(parts, 7),
+                "battery_pct":   self._col(parts, 8),
+                "fan_rpm":       self._col(parts, 9),
+                "ssd_used":      self._col(parts, 11),
+            })
+        return rows
+
+    @staticmethod
+    def _read_complete_lines(path, offset):
+        """Text of `path` from byte `offset` up to its last newline, and the
+        new offset. A line still being appended (no newline yet) is left for
+        the next read rather than parsed half-written."""
+        with open(path, "rb") as f:
+            f.seek(offset)
+            data = f.read()
+        end = data.rfind(b"\n") + 1
+        return data[:end].decode("utf-8", "replace"), offset + end
+
     def _load_history(self):
         now = time.monotonic()
         if (self._hist_cache is not None
                 and now - self._hist_cache[0] < self._HIST_TTL):
             return self._hist_cache[1]
         path = self._hist_csv_path()
-        # Parsing a month of samples (~20k rows) takes long enough on a Pi to
-        # stutter the UI, and this runs on the render thread — so only
-        # re-parse when the file actually changed since the last load.
+        # Parsing a month of samples (~90k rows at a 30 s interval) takes
+        # about a second on a Pi, and this runs on the render thread — so
+        # only look again when the file actually changed since the last load.
         try:
             st  = os.stat(path)
             sig = (st.st_mtime_ns, st.st_size, st.st_ino)
         except OSError:
             sig = None
-        if (self._hist_cache is not None and sig is not None
-                and self._hist_cache[2] == sig):
-            self._hist_cache = (now, self._hist_cache[1], sig)
-            return self._hist_cache[1]
-        rows = []
-        try:
-            with open(path) as f:
-                for line in f:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    parts = line.split(",")
-                    # 5 cols = pre-1.1.0 (no voltage); 6 = 1.1.x (+voltage);
-                    # 8 = 1.2.0 (+gpu_temp, +storage_temp); 9 = up to 1.4 (+battery_pct);
-                    # 13 = 1.5.0+ (+fan_rpm, +fan_pwm_pct, +ssd_percent_used,
-                    # +ssd_warning).
-                    if len(parts) < 5:
-                        continue
-                    try:
-                        ts = _dt.fromisoformat(parts[0])
-                    except Exception:
-                        continue
-                    rows.append({
-                        "ts":            ts,
-                        "cpu_pct":       self._col(parts, 1),
-                        "ram_pct":       self._col(parts, 2),
-                        "cpu_temp":      self._col(parts, 3),
-                        "disk_pct":      self._col(parts, 4),
-                        "voltage":       self._col(parts, 5),
-                        "gpu_temp":      self._col(parts, 6),
-                        "storage_temp":  self._col(parts, 7),
-                        "battery_pct":   self._col(parts, 8),
-                        "fan_rpm":       self._col(parts, 9),
-                        "ssd_used":      self._col(parts, 11),
-                    })
-        except FileNotFoundError:
-            # No metrics.csv yet (logger not installed/started) — the tab
-            # already says so. Recording it as an error re-lit the header's
-            # degraded ⚠ on every reload, i.e. permanently while on this tab.
-            pass
-        except Exception as e:
-            # e.g. a PermissionError on the file — worth a (deduplicated) record.
-            _note("FullRenderer._load_history", e)
-        # _render_history assumes chronological order (filtered[0]/[-1] as the
-        # oldest/newest bound of the resample grid); an out-of-order CSV — clock
-        # adjustments, concatenated files, manual edits — would otherwise send
-        # the bin-index math negative and crash with an IndexError.
-        rows.sort(key=lambda r: r["ts"])
+        prev = self._hist_cache
+        if prev is not None and sig is not None and prev[2] == sig:
+            self._hist_cache = (now, prev[1], sig)
+            return prev[1]
+        rows = None
+        # The logger only ever appends; its retention trim replaces the file
+        # (a new inode). Same file, grown: parse just the new lines instead of
+        # re-reading the whole month every time a sample is added.
+        if (prev is not None and sig is not None and prev[2] is not None
+                and self._hist_offset is not None
+                and sig[2] == prev[2][2] and sig[1] >= self._hist_offset):
+            try:
+                text, offset = self._read_complete_lines(path, self._hist_offset)
+                new = self._parse_history_lines(text.splitlines())
+                rows = prev[1] + new  # a new list: identity marks a change
+                if new and prev[1] and new[0]["t"] < prev[1][-1]["t"]:
+                    rows.sort(key=lambda r: r["t"])
+                self._hist_offset = offset
+            except Exception:
+                rows = None  # fall back to a full read below
+        if rows is None:
+            rows = []
+            self._hist_offset = None
+            try:
+                text, offset = self._read_complete_lines(path, 0)
+                rows = self._parse_history_lines(text.splitlines())
+                self._hist_offset = offset
+            except FileNotFoundError:
+                # No metrics.csv yet (logger not installed/started) — the tab
+                # already says so. Recording it as an error re-lit the header's
+                # degraded ⚠ on every reload, i.e. permanently while on this tab.
+                pass
+            except Exception as e:
+                # e.g. a PermissionError on the file — worth a (deduplicated) record.
+                _note("FullRenderer._load_history", e)
+            # _history_series assumes chronological order; an out-of-order CSV
+            # — clock adjustments, concatenated files, manual edits — would
+            # otherwise send the bin-index math negative.
+            rows.sort(key=lambda r: r["t"])
         self._hist_cache = (now, rows, sig)
         return rows
 
     @staticmethod
     def _median_interval(timestamps):
-        """Median spacing (seconds) between consecutive samples; 120s (the
-        logger default) when there are too few to estimate. Needs ≥3."""
-        if len(timestamps) < 3:
+        """Median spacing (seconds) between consecutive datetimes; see
+        _median_gap."""
+        return FullRenderer._median_gap([t.timestamp() for t in timestamps])
+
+    @staticmethod
+    def _median_gap(times):
+        """Median spacing (seconds) between consecutive epoch timestamps;
+        120s (the logger default) when there are too few to estimate.
+        Needs ≥3."""
+        if len(times) < 3:
             return 120.0
-        deltas = sorted(timestamps[i].timestamp() - timestamps[i - 1].timestamp()
-                        for i in range(1, len(timestamps)))
+        deltas = sorted(times[i] - times[i - 1] for i in range(1, len(times)))
         n = len(deltas)
         median = deltas[n // 2] if n % 2 else (deltas[n // 2 - 1] + deltas[n // 2]) / 2
         # A median of 0 (many duplicate/near-duplicate timestamps — bad clock
         # resolution, manually edited/concatenated CSVs) would otherwise
         # divide-by-zero in the resampling; it isn't a meaningful interval.
         return max(median, 1.0)
+
+    _HIST_METRICS = (
+        ("CPU %",      "cpu_pct",      "cpu_pct"),
+        ("RAM %",      "ram_pct",      "ram_pct"),
+        ("TEMP °C",    "cpu_temp",     "cpu_temp"),
+        ("DISK %",     "disk_pct",     "disk_pct"),
+        ("VOLT V",     "voltage",      "voltage"),
+        ("GPU °C",     "gpu_temp",     "gpu_temp"),
+        ("SSD °C",     "storage_temp", "storage_temp"),
+        ("BATT %",     "battery_pct",  "battery_pct"),
+        ("FAN rpm",    "fan_rpm",      None),
+        ("SSD USED %", "ssd_used",     None),
+    )
+
+    def _history_series(self, rows, win_secs, max_points, now_ts):
+        """Per-metric chart data for the HISTORY window ending at `now_ts`,
+        or None when the window has no rows. Pure computation over the
+        loaded rows (sorted by "t"); see _history_series_cached."""
+        times = [r["t"] for r in rows]
+        start = bisect.bisect_left(times, now_ts - win_secs)
+        filtered, ftimes = rows[start:], times[start:]
+        if not filtered:
+            return None
+        # Estimate the logger's sample interval from the data (median of the
+        # deltas between consecutive samples) so gap detection and the coverage
+        # check adapt to a non-default --interval. Needs ≥3 rows to be
+        # meaningful; otherwise assume the 120s default.
+        sample_interval = self._median_gap(ftimes)
+        charts = []
+        for label, key, thresh_key in self._HIST_METRICS:
+            ts, vs = [], []
+            for r, t in zip(filtered, ftimes, strict=True):
+                v = r.get(key)
+                if v is not None:
+                    ts.append(t)
+                    vs.append(v)
+            if not ts:
+                continue
+            # Resample onto a uniform time grid instead of plotting one column
+            # per sample. asciichartpy is index-based (evenly spaced columns,
+            # no notion of time), so index-based plotting made the x-axis
+            # labels — which interpolate linearly in wall-clock time — wrong
+            # around any gap: an 8-hour outage collapsed to a single column
+            # while the labels kept assuming uniform time flow across the
+            # width. Bucketing by time makes column position linear in time
+            # by construction, so the label math is correct for free, and an
+            # outage occupies its true width on screen. Samples that land in
+            # the same bin are averaged, matching what the logger itself
+            # already does (psutil.cpu_percent averages the interval).
+            old_t, new_t = ts[0], ts[-1]
+            span = max(new_t - old_t, 1.0)
+            # Never make bins narrower than this metric's own sample interval,
+            # or a normally-running logger would leave most bins empty and
+            # speckle the chart with false gaps. Per metric, not per row: a
+            # sensor that only reports every few samples (or was added later)
+            # would otherwise show a gap marker between every reading.
+            metric_interval = max(sample_interval, self._median_gap(ts))
+            n_bins = max(2, min(max_points, int(span / metric_interval) + 1))
+            bin_w  = span / n_bins
+            sums   = [0.0] * n_bins
+            counts = [0]   * n_bins
+            last   = n_bins - 1
+            for t, v in zip(ts, vs, strict=True):
+                i = int((t - old_t) / bin_w)
+                if i > last:
+                    i = last
+                sums[i]   += v
+                counts[i] += 1
+            values = [sums[i] / counts[i] if counts[i] else float("nan")
+                      for i in range(n_bins)]
+            latest = next((v for v in reversed(values) if not math.isnan(v)), None)
+            if len(values) < 2 or latest is None:
+                values = None  # nothing drawable (kept for scroll positions)
+            charts.append({"label": label, "key": key, "thresh_key": thresh_key,
+                           "values": values, "latest": latest, "old_t": old_t,
+                           "new_t": new_t, "n_bins": n_bins})
+        return {"oldest_t": ftimes[0], "newest_t": ftimes[-1],
+                "sample_interval": sample_interval, "charts": charts}
+
+    def _history_series_cached(self, rows, win_secs, max_points, now_ts):
+        """_history_series(), recomputed only when it could look different.
+
+        The TUI redraws every second, and recomputing a month of samples per
+        frame cost ~0.9 s of CPU on a laptop and ~3.3 s on a Pi 4 at a 30 s
+        logger interval — the tab redrew slower than once a second. The
+        result only changes when the rows, the window or the width change, or
+        when time has moved on by about one chart column (capped at 5 min, so
+        a growing chart keeps up)."""
+        key = (win_secs, max_points)
+        c = self._series_cache
+        max_age = min(300.0, max(5.0, win_secs / max_points))
+        # New samples within less than a column's worth of time can only
+        # change the last column, so they wait for the next recompute too —
+        # except when there was nothing to show before (first data).
+        if (c is not None and c["key"] == key
+                and 0 <= now_ts - c["now_ts"] < max_age
+                and (c["rows"] is rows or c["series"] is not None)):
+            return c["series"]
+        series = self._history_series(rows, win_secs, max_points, now_ts)
+        self._series_cache = {"key": key, "rows": rows, "now_ts": now_ts,
+                              "series": series}
+        return series
 
     def _render_history(self, history_window, history_scroll=0):
         H, W = self.win.getmaxyx()
@@ -1466,24 +1612,19 @@ class FullRenderer:
             self._add(mid + 1, max(0, (W - len(msg2)) // 2), msg2, cp(CP_MUTED))
             return
 
-        now_ts   = _dt.now().timestamp()
-        win_secs = window_secs[history_window]
-        cutoff   = now_ts - win_secs
-        filtered = [r for r in rows if r["ts"].timestamp() >= cutoff]
-        if not filtered:
+        now_ts     = _dt.now().timestamp()
+        win_secs   = window_secs[history_window]
+        max_points = max(2, W - 12)
+        series     = self._history_series_cached(rows, win_secs, max_points, now_ts)
+        if series is None:
             msg = f"No data in the last {wlabel.lower()}."
             self._add(cy + ch // 2, max(0, (W - len(msg)) // 2), msg, cp(CP_MUTED))
             return
 
         # Time-axis timestamps, shared across every chart in this window.
-        oldest_ts = filtered[0]["ts"]
-        newest_ts = filtered[-1]["ts"]
-
-        # Estimate the logger's sample interval from the data (median of the
-        # deltas between consecutive samples) so gap detection and the coverage
-        # check adapt to a non-default --interval. Needs ≥3 rows to be
-        # meaningful; otherwise assume the 120s default.
-        sample_interval = self._median_interval([r["ts"] for r in filtered])
+        oldest_ts       = _dt.fromtimestamp(series["oldest_t"])
+        newest_ts       = _dt.fromtimestamp(series["newest_t"])
+        sample_interval = series["sample_interval"]
 
         def _fmt_axis(dt_obj):
             # 1h / 8h / 24h windows use clock time; 7d / 30d use calendar date.
@@ -1514,76 +1655,22 @@ class FullRenderer:
                 self._add(row, 0, cov_line, cp(CP_MUTED))
             row += 1
 
-        chart_h    = 5
-        max_points = max(2, W - 12)
-        metrics    = [
-            ("CPU %",     "cpu_pct",      "cpu_pct"),
-            ("RAM %",     "ram_pct",      "ram_pct"),
-            ("TEMP °C",   "cpu_temp",     "cpu_temp"),
-            ("DISK %",    "disk_pct",     "disk_pct"),
-            ("VOLT V",    "voltage",      "voltage"),
-            ("GPU °C",    "gpu_temp",     "gpu_temp"),
-            ("SSD °C",    "storage_temp", "storage_temp"),
-            ("BATT %",    "battery_pct",  "battery_pct"),
-            ("FAN rpm",   "fan_rpm",      None),
-            ("SSD USED %", "ssd_used",    None),
-        ]
-
+        chart_h = 5
         # Charts that actually have data in this window; scrolling steps
         # through this list one whole chart at a time.
-        plotted = []
-        for label, key, thresh_key in metrics:
-            pairs = [(r["ts"], r[key]) for r in filtered if r.get(key) is not None]
-            if pairs:
-                plotted.append((label, key, thresh_key, pairs))
+        plotted = series["charts"]
         self.hist_scroll_max = max(0, len(plotted) - 1)
         scroll = max(0, min(history_scroll, self.hist_scroll_max))
         if scroll:
             self._label(cy, 0, f"HISTORY — {wlabel}  [h] next window  "
                                f"[↑↓] scroll ({scroll + 1}/{len(plotted)})")
 
-        for label, key, thresh_key, pairs in plotted[scroll:]:
-            timestamps  = [p[0] for p in pairs]
-            true_oldest = timestamps[0]
-            true_newest = timestamps[-1]
-
-            # Resample onto a uniform time grid instead of plotting one column
-            # per sample. asciichartpy is index-based (evenly spaced columns,
-            # no notion of time), so index-based plotting made the x-axis
-            # labels — which interpolate linearly in wall-clock time — wrong
-            # around any gap: an 8-hour outage collapsed to a single column
-            # while the labels kept assuming uniform time flow across the
-            # width. Bucketing by time makes column position linear in time
-            # by construction, so the label math below is correct for free,
-            # and an outage occupies its true width on screen. Samples that
-            # land in the same bin are averaged, matching what the logger
-            # itself already does (psutil.cpu_percent averages the interval).
-            old_t = true_oldest.timestamp()
-            new_t = true_newest.timestamp()
-            span  = max(new_t - old_t, 1.0)
-            # Never make bins narrower than this metric's own sample interval,
-            # or a normally-running logger would leave most bins empty and
-            # speckle the chart with false gaps. Per metric, not per row: a
-            # sensor that only reports every few samples (or was added later)
-            # would otherwise show a gap marker between every reading.
-            metric_interval = max(sample_interval, self._median_interval(timestamps))
-            n_bins = max(2, min(max_points, int(span / metric_interval) + 1))
-            bin_w  = span / n_bins
-            sums   = [0.0] * n_bins
-            counts = [0]   * n_bins
-            for ts, v in pairs:
-                i = min(n_bins - 1, int((ts.timestamp() - old_t) / bin_w))
-                sums[i]   += v
-                counts[i] += 1
-            values = [sums[i] / counts[i] if counts[i] else float("nan")
-                      for i in range(n_bins)]
-
-            if len(values) < 2:
+        for chart in plotted[scroll:]:
+            label, key, thresh_key = chart["label"], chart["key"], chart["thresh_key"]
+            values, latest = chart["values"], chart["latest"]
+            old_t, new_t, n_bins = chart["old_t"], chart["new_t"], chart["n_bins"]
+            if values is None:
                 continue
-
-            latest = next((v for v in reversed(values) if not math.isnan(v)), None)
-            if latest is None:
-                continue  # every bin in this window is a gap for this metric
             chart_attr = threshold_cp(latest, thresh_key)
 
             if row >= cy + ch:

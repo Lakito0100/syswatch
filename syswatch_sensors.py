@@ -18,7 +18,7 @@ import psutil
 
 import syswatch_files as files
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
 
 # ── debug logging ─────────────────────────────────────────────────────────────
 # A shared, dependency-free error-tracking facility used by syswatch.py and
