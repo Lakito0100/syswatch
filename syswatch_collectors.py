@@ -17,6 +17,7 @@ from datetime import datetime as _dt
 
 import psutil
 
+import syswatch_drives as drives
 import syswatch_sensors as sensors
 from syswatch_state import (NUM_CORES, _note, _state, _state_lock, push_alert,
                             settings)
@@ -194,6 +195,9 @@ class Metrics:
         s["voltage"]   = self._voltage()   if is_pi else None
         s["cpu_freq"]  = freq
         s["throttled"] = self._throttled() if is_pi else None
+        # [] on machines without a fan (Pi 4, most VMs): the SYSTEM tab hides
+        # the rows entirely, like battery.
+        s["fans"]      = sensors.fans()
 
         disk = psutil.disk_usage("/")
         s.update(disk_used=disk.used, disk_total=disk.total, disk_pct=disk.percent)
@@ -727,6 +731,19 @@ class StorageThread(threading.Thread):
                 # card as WARNING; leaving health None renders an honest N/A.
                 if is_mmc and smart["health"] is None and dev_err is not None:
                     smart["health"] = "GOOD" if (dev_err == 0 and fs_err == 0) else "WARNING"
+                # Per-drive SSD health (sysfs + UDisks2, no root; UDisks2 is
+                # cached for drives.UDISKS_TTL inside). When smartctl gave
+                # nothing for the root device — the normal case without root —
+                # its SMART HEALTH / POWER ON lines come from here instead.
+                drive_list = drives.drive_health()
+                root_drive = next((d for d in drive_list
+                                   if base and d.get("block") == base), None)
+                if root_drive is not None:
+                    if smart["health"] is None and root_drive.get("health"):
+                        smart["health"] = ("GOOD" if root_drive["health"] == "OK"
+                                           else root_drive["health"])
+                    if smart["power_on_hours"] is None:
+                        smart["power_on_hours"] = root_drive.get("power_on_hours")
                 fs_root  = self._fs_stats("/")
                 boot     = sensors.boot_mount()
                 fs_boot  = self._fs_stats(boot) if boot else None
@@ -748,6 +765,7 @@ class StorageThread(threading.Thread):
                     "io_read_sectors":  io["read_sectors"]  if io else None,
                     "io_write_sectors": io["write_sectors"] if io else None,
                     "bytes_written":    io["write_sectors"] * 512 if io else None,
+                    "drives":           drive_list,
                 }
                 with _state_lock:
                     _state["storage"] = snap

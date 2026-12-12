@@ -69,6 +69,7 @@ class SampleRowTests(unittest.TestCase):
              mock.patch.object(s, "gpu_temp", return_value=None), \
              mock.patch.object(s, "cpu_temp", return_value=55.0), \
              mock.patch.object(s, "storage_temp", return_value=None), \
+             mock.patch.object(s, "SYS_ROOT", self.tmp.name), \
              mock.patch.object(s.shutil, "which", return_value="/usr/bin/vcgencmd"), \
              mock.patch("subprocess.run", side_effect=fake_run), \
              mock.patch.object(logger.time, "sleep", side_effect=fake_sleep), \
@@ -85,9 +86,12 @@ class SampleRowTests(unittest.TestCase):
         # so the gpu_temp column stayed empty on every Pi and HISTORY never
         # drew a GPU chart there.
         row = self._one_row_on_a_pi()
-        self.assertEqual(len(row), 9)
+        self.assertEqual(len(row), 13)
         self.assertEqual(row[5], "0.8688")
         self.assertEqual(row[6], "62.8")
+        # A Pi 4 with no fan and an SD card: fan_rpm, fan_pwm_pct,
+        # ssd_percent_used and ssd_warning are empty, not 0.
+        self.assertEqual(row[9:], ["", "", "", ""])
 
 
 class AlertTests(unittest.TestCase):

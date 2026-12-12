@@ -344,7 +344,29 @@ def _fake_system_snap(is_pi=False):
         "load_avg": (0.1, 0.2, 0.3),
         "wifi": {"iface": "wlan0", "signal": -67.0, "quality": 43.0},
         "uptime": 100000, "top_procs": now_procs,
+        "fans": ([{"chip": "pwmfan", "index": 1, "label": None, "name": "", "rpm": 0,
+                   "pwm_pct": 0}] if is_pi else
+                 [{"chip": "thinkpad", "index": 1, "label": None, "name": "1",
+                   "rpm": 2473, "pwm_pct": 100},
+                  {"chip": "thinkpad", "index": 2, "label": "a very long fan label " * 3,
+                   "name": "a very long fan label " * 3, "rpm": 2196, "pwm_pct": None}]),
     }
+
+
+_FAKE_DRIVES = [
+    {"name": "nvme0", "block": "nvme0n1", "kind": "nvme", "model": "SAMSUNG MZVLB1T0HBLR-000L7",
+     "firmware": "5M2QEXF7", "temp": 33.9, "temp_max": 83.8, "temp_crit": 84.8,
+     "temp_alarm": False, "source": "udisks2", "critical_warning": [],
+     "power_on_hours": 2554, "percent_used": 1, "avail_spare": 100, "spare_thresh": 10,
+     "media_errors": 0, "data_written": 28645517312000, "health": "OK", "reasons": []},
+    {"name": "nvme1", "block": "nvme1n1", "kind": "nvme", "model": "WORN" * 20,
+     "firmware": None, "temp": 90.0, "temp_max": 80.0, "temp_crit": 85.0, "temp_alarm": True,
+     "percent_used": 104, "avail_spare": 3, "spare_thresh": 10, "media_errors": 7,
+     "health": "WARNING", "reasons": ["critical warning: spare, temperature",
+                                      "spare below threshold", "temperature alarm"]},
+    {"name": "mmcblk0", "block": "mmcblk0", "kind": "mmc", "model": "SL16G",
+     "temp": None, "health": None, "reasons": []},
+]
 
 
 def _fake_scan_status(**over):
@@ -389,7 +411,8 @@ class RenderTests(unittest.TestCase):
             t = now - timedelta(days=8)
             while t < now:
                 if not (now - timedelta(hours=10) < t < now - timedelta(hours=6)):
-                    f.write(f"{t:%Y-%m-%dT%H:%M:%S},12.5,40.0,55.5,61.0,1.2625,48.0,41.0,90.0\n")
+                    f.write(f"{t:%Y-%m-%dT%H:%M:%S},12.5,40.0,55.5,61.0,1.2625,48.0,41.0,90.0,"
+                            f"{t.minute * 40},{t.minute},3,0\n")
                 t += timedelta(minutes=30)
             f.write("garbage line\n")
             f.write(f"{now:%Y-%m-%dT%H:%M:%S},1,2,,4\n")       # 5-column legacy row
@@ -425,7 +448,8 @@ class RenderTests(unittest.TestCase):
                         "temp": 77.0, "fs_root": {"total": 100, "used": 99, "free": 1, "pct": 99.0},
                         "boot_mount": "/boot/efi", "fs_boot": None, "dev_errors": None,
                         "fs_errors": 3, "io_reads": 1, "io_writes": 2, "io_read_sectors": 3,
-                        "io_write_sectors": 4, "bytes_written": 2048},
+                        "io_write_sectors": 4, "bytes_written": 2048,
+                        "drives": _FAKE_DRIVES},
             "backup": {"last_run": {"status": "ok", "timestamp": "2026-01-01T00:00:00",
                                     "duration_s": 75.5, "files_transferred": 12345,
                                     "files_unchanged": 9, "total_size_human": "1.2 GB"},
@@ -451,7 +475,9 @@ class RenderTests(unittest.TestCase):
         half_hostile = dict(good, backup={"last_run": None}, services=[],
                             storage=dict(good["storage"], device=None, kind="mmc",
                                          card_type="SD", smart_health=None, io_reads=None))
-        return [good, hostile, pi, half_hostile, never]
+        no_fan = dict(good, system=dict(_fake_system_snap(), fans=[]),
+                      storage=dict(good["storage"], drives=[]))
+        return [good, hostile, pi, half_hostile, never, no_fan]
 
     def test_every_tab_every_size(self):
         self._write_history()
@@ -472,6 +498,46 @@ class RenderTests(unittest.TestCase):
                             # exercise both paths.
                             renderer._hist_cache = None
                     self.assertIn("SYSWATCH" if w >= 40 and h >= 12 else "too small", win.text())
+
+    def _draw(self, tab_id, state, h=40, w=120):
+        win = helpers.FakeWin(h, w)
+        renderer = rnd.FullRenderer(win, self.tabs)
+        tab = [t for t, _ in self.tabs].index(tab_id) + 1
+        renderer.render(tab, state, "", "normal", "", 0, 0)
+        return win.text()
+
+    def test_fans_shown_and_hidden(self):
+        good, _hostile, pi, *_rest, no_fan = self._states()
+        text = self._draw("system", good)
+        self.assertIn("FAN 1", text)
+        self.assertIn("2473 rpm 100%", text)
+        self.assertIn("2196 rpm", text)
+        self.assertIn("0 rpm (idle)   0%", self._draw("system", pi))
+        self.assertNotIn("FAN", self._draw("system", no_fan))
+        # At 24x80 the fan rows still fit and FREQ isn't pushed out.
+        small = self._draw("system", good, 24, 80)
+        self.assertIn("FAN 1", small)
+        self.assertIn("FREQ", small)
+
+    def test_drive_health_section(self):
+        good, *_rest, no_fan = self._states()
+        text = self._draw("storage", good)
+        self.assertIn("DRIVE HEALTH", text)
+        self.assertIn("nvme0n1  OK  SAMSUNG MZVLB1T0HBLR-000L7 (fw 5M2QEXF7)", text)
+        self.assertIn("used 1%  spare 100% (min 10%)  temp 34°C (max 84)  on 2554 h  "
+                      "written 26.1TB", text)
+        self.assertIn("WARNING (critical warning: spare, temperature", text)
+        self.assertIn("mmcblk0  no health data  SL16G", text)
+        self.assertNotIn("DRIVE HEALTH", self._draw("storage", no_fan))
+        # Narrow: values wrap onto indented lines instead of running off.
+        narrow = self._draw("storage", good, 30, 40)
+        self.assertIn("  used 1%  spare 100% (min 10%)", narrow)
+
+    def test_history_has_fan_and_ssd_charts(self):
+        self._write_history()
+        text = self._draw("history", self._states()[0], 120, 120)
+        self.assertIn("FAN rpm", text)
+        self.assertIn("SSD USED %  3.0", text)
 
     def test_history_renders_charts_and_gap_markers(self):
         self._write_history()

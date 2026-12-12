@@ -1,6 +1,6 @@
 # syswatch
 
-A terminal system monitor for Linux (Debian, Ubuntu, Pop!_OS, Raspberry Pi OS, and most other systemd-based distros). syswatch displays CPU usage, memory, temperature (CPU, GPU, and storage, whatever sensors the machine actually has), battery charge, network activity, connected devices, live journal logs, systemd service health, storage health, and (on machines with it installed) backup status — all in a single curses TUI that refreshes every second.
+A terminal system monitor for Linux (Debian, Ubuntu, Pop!_OS, Raspberry Pi OS, and most other systemd-based distros). syswatch displays CPU usage, memory, temperature (CPU, GPU, and storage, whatever sensors the machine actually has), fan speed, battery charge, SSD wear and health, network activity, connected devices, live journal logs, systemd service health, storage health, and (on machines with it installed) backup status — all in a single curses TUI that refreshes every second.
 
 syswatch detects the hardware it's running on and adapts: Raspberry Pi throttle flags and core voltage only appear on a Pi; GPU temperature is read from whichever of NVIDIA (`nvidia-smi`), AMD (sysfs `hwmon`), or Intel (`psutil`'s `i915` sensor) is actually present; the STORAGE tab reads SMART data from whatever the root filesystem actually sits on (NVMe, SATA, SD/eMMC); rows with no available sensor are hidden rather than shown as `N/A`.
 
@@ -18,6 +18,7 @@ Soft dependencies (each feature degrades gracefully — hiding the relevant row 
 - `lm-sensors` (`sensors-detect`) for CPU/motherboard temperature sensors on non-Pi hardware
 - `smartmontools` (`smartctl`) for storage health/temperature when not exposed via `psutil.sensors_temperatures()`
 - `nvidia-smi` for NVIDIA GPU temperature (ships with the NVIDIA driver)
+- **UDisks2** (`udisks2`, the disk service most desktops already run) — optional, and only needed for SSD wear values (percentage used, spare, power-on hours, data written, SMART warnings) in the STORAGE tab's DRIVE HEALTH section. Without it, NVMe drives still show model, firmware and temperature from sysfs. See [Drive health without root](#drive-health-without-root).
 
 ---
 
@@ -203,7 +204,7 @@ The default `[services] watch` list is platform-aware, not baked into the exampl
 The tab bar always starts with SYSTEM, NETWORK, LOGS, SERVICES, STORAGE and ends with HISTORY. BACKUP is inserted between STORAGE and HISTORY only when `project-backup` is detected as installed — otherwise it's omitted and the remaining tabs (and their number keys) shift down by one. `build_tabs()` computes this list at startup, so it genuinely varies by machine; don't assume a fixed tab count or a fixed number-key mapping.
 
 ### 1 · SYSTEM
-Real-time CPU usage for each core plus an average bar with sparkline history. RAM and swap usage with bars, plus battery charge (percentage only) if the machine reports one — hidden entirely on desktops/servers/most Pi setups with no battery. CPU temperature, GPU temperature (vendor auto-detected: NVIDIA via `nvidia-smi`, AMD via sysfs `hwmon`, Intel via `psutil`'s `i915` sensor — on a multi-GPU machine the first GPU reported is shown), and storage temperature — each with a visual bar, and each row hidden entirely if no working sensor is found. Current CPU clock frequency. On Raspberry Pi only: core voltage and a throttle indicator showing under-voltage, frequency cap, throttle, and soft-temp-limit flags (● = active now, ○ = never) — these are Pi-specific concepts (`vcgencmd`) with no portable equivalent, so they're simply absent on other hardware. Network RX/TX rates and disk read/write rates with per-channel sparklines. Top processes by CPU (`[ui] top_n`, default 5) with PID, name, CPU%, memory%, and status.
+Real-time CPU usage for each core plus an average bar with sparkline history. RAM and swap usage with bars, plus battery charge (percentage only) if the machine reports one — hidden entirely on desktops/servers/most Pi setups with no battery. CPU temperature, GPU temperature (vendor auto-detected: NVIDIA via `nvidia-smi`, AMD via sysfs `hwmon`, Intel via `psutil`'s `i915` sensor — on a multi-GPU machine the first GPU reported is shown), and storage temperature — each with a visual bar, and each row hidden entirely if no working sensor is found. One FAN row per fan the kernel reports (see [Fan speed](#fan-speed)): its speed in rpm, plus a bar and the duty % where the fan has a PWM control; a stopped fan reads `0 rpm (idle)`. A machine with no fan (a Pi 4, most desktops without a fan driver, VMs) shows no FAN row at all, like BATT. Current CPU clock frequency. On Raspberry Pi only: core voltage and a throttle indicator showing under-voltage, frequency cap, throttle, and soft-temp-limit flags (● = active now, ○ = never) — these are Pi-specific concepts (`vcgencmd`) with no portable equivalent, so they're simply absent on other hardware. Network RX/TX rates and disk read/write rates with per-channel sparklines. Top processes by CPU (`[ui] top_n`, default 5) with PID, name, CPU%, memory%, and status.
 
 ### 2 · NETWORK
 Lists the devices on the local network — IP address, MAC address, resolved hostname, time since last seen, and status (Active / Recent / Idle / INTRUDER) — by reading the kernel's neighbour (ARP) table passively. That passive reading is all syswatch does on a network unless you explicitly allow more.
@@ -254,7 +255,20 @@ Watches the systemd units listed under `[services] watch` in your config (platfo
 ### 5 · STORAGE
 Reports the health of whatever device the root filesystem actually lives on — SD card, eMMC, NVMe, or SATA/USB disk — auto-detected via `psutil.disk_partitions()` and `lsblk`. NVMe and SATA disks are read via `smartctl`; SD/eMMC cards fall back to kernel sysfs registers (`pre_eol_info`, `life_time`) and dmesg error counts. Shows the detected device and type, SMART health status, storage temperature, power-on hours, bytes written this boot, filesystem usage for `/` and (if it's a separate mount) the boot partition — detected as whichever of `/boot/firmware`, `/boot`, `/boot/efi` actually has its own mount, so it isn't shown at all on a system with no separate boot partition — and raw I/O counters since boot.
 
-The device/filesystem error counts come from the kernel ring buffer, which most distributions (Debian, Ubuntu, Pop!\_OS) restrict to root by default via `kernel.dmesg_restrict=1`. When it can't be read those counts show **`N/A`** rather than `0` — an unreadable log is not the same as a clean one, and on an SD/eMMC card whose health is derived from those counts the health field reads `N/A` too instead of guessing. Run syswatch with `sudo` (or set `kernel.dmesg_restrict=0`) to get real counts. Likewise, most SMART fields need `smartctl` to be able to open the device, which normally means running as root; without that they read `N/A`.
+The device/filesystem error counts come from the kernel ring buffer, which most distributions (Debian, Ubuntu, Pop!\_OS) restrict to root by default via `kernel.dmesg_restrict=1`. When it can't be read those counts show **`N/A`** rather than `0` — an unreadable log is not the same as a clean one, and on an SD/eMMC card whose health is derived from those counts the health field reads `N/A` too instead of guessing. Run syswatch with `sudo` (or set `kernel.dmesg_restrict=0`) to get real counts. Likewise, most SMART fields need `smartctl` to be able to open the device, which normally means running as root; without that they read `N/A` — unless the drive's health is available without root from UDisks2 (below), in which case SMART HEALTH and POWER ON for the root device are filled in from there.
+
+**DRIVE HEALTH** lists every physical drive (NVMe, SATA/SCSI, SD/eMMC; not loop, zram or device-mapper devices) with its health, read without root (see [Drive health without root](#drive-health-without-root)):
+
+```
+nvme0n1  OK  SAMSUNG MZVLB1T0HBLR-000L7 (fw 5M2QEXF7)
+  used 1%  spare 100% (min 10%)  temp 34°C (max 84)  on 2554 h  written 26.1TB
+mmcblk0  no health data  SL16G
+```
+
+- **Health**: `OK`, or `WARNING (reason)` when the NVMe critical-warning field is set, available spare is below the drive's own threshold, a SATA drive reports SMART failing or failing attributes, or the drive's temperature alarm is raised. Drives with nothing to judge by — SD cards, USB sticks, an NVMe drive when UDisks2 isn't available — say `no health data`.
+- **used**: the NVMe "percentage used" lifespan estimate (100% = rated endurance reached; it can go past 100). **spare**: available spare with the drive's minimum. **temp**: the live temperature, with the drive's warning threshold. **on**: power-on hours. **written**: total data written over the drive's life. A **media errors** count appears only when it's not zero.
+- Only values that could actually be read are shown — a missing one is left out, never shown as an error. The fields wrap onto more lines on a narrow terminal.
+- The section is hidden entirely on a machine where no drive is found.
 
 ### 6 · BACKUP *(only shown if `project-backup` is installed)*
 > Requires the [project-backup](https://github.com/Lakito0100/backup-system) tool.
@@ -262,27 +276,60 @@ The device/filesystem error counts come from the kernel ring buffer, which most 
 Reads `/var/log/project-backup-status.json` written by the `project-backup` tool. Displays the status, timestamp, duration, and file counts of the last backup run; lists configured source paths with existence checks; and shows a scrollable run history with a files-transferred sparkline. syswatch checks at startup whether `project-backup` is installed and enabled (systemd unit/timer, or the status file already exists); if not, this tab is omitted entirely rather than shown empty.
 
 ### 7 · HISTORY
-Reads the metrics CSV recorded by syswatch-logger and renders line charts for CPU %, RAM %, CPU temperature, disk %, core voltage, GPU temperature, storage temperature, and battery charge over the selected time window — a chart is only drawn for a metric that has data in the current window, so e.g. the voltage chart won't appear on non-Pi hardware and the battery chart won't appear on a machine with no battery. Press `h` while on this tab to cycle between the last 1 hour, 8 hours, 24 hours, 7 days, and 30 days. If the terminal is too short to fit all charts, **press `↓`/`↑` to scroll one chart at a time** — the header shows the current position (e.g. `(2/6)`) while scrolled. Each chart is coloured using the same warning/critical thresholds as the live display. If no data is available yet, a message prompts you to start syswatch-logger. When syswatch is launched with `sudo` (so `~` resolves to `/root`), it reads the invoking user's CSV instead — see [Per-user files under `sudo`](#files-and-sudo), which applies identically to the config, the device allowlist and the alert logs.
+Reads the metrics CSV recorded by syswatch-logger and renders line charts for CPU %, RAM %, CPU temperature, disk %, core voltage, GPU temperature, storage temperature, battery charge, fan speed and SSD percentage used over the selected time window — a chart is only drawn for a metric that has data in the current window, so e.g. the voltage chart won't appear on non-Pi hardware, and the battery, fan and SSD charts won't appear on a machine without a battery, a fan or SSD wear data. Press `h` while on this tab to cycle between the last 1 hour, 8 hours, 24 hours, 7 days, and 30 days. If the terminal is too short to fit all charts, **press `↓`/`↑` to scroll one chart at a time** — the header shows the current position (e.g. `(2/6)`) while scrolled. Each chart is coloured using the same warning/critical thresholds as the live display. If no data is available yet, a message prompts you to start syswatch-logger. When syswatch is launched with `sudo` (so `~` resolves to `/root`), it reads the invoking user's CSV instead — see [Per-user files under `sudo`](#files-and-sudo), which applies identically to the config, the device allowlist and the alert logs.
 
 Data is plotted on a uniform time grid rather than one column per sample, so a gap in logging (the machine was off or asleep) occupies its true width on the chart — a dotted band — instead of collapsing to a single column with misleading axis labels.
 
 ---
 
+## Fan speed
+
+syswatch scans `/sys/class/hwmon/hwmon*/` for `fan*_input` (rpm) on every refresh — hwmon numbers change between boots, so none are hard-coded. Each fan is named by the driver's `fan*_label` if it has one, otherwise by its number (just `FAN` when there's only one), with the hwmon chip name added where two would look the same. Where the chip has a matching `pwmN` (0–255), it's shown as duty %. This is read-only: syswatch never writes `pwm*` or changes fan settings.
+
+- **Raspberry Pi 5** (e.g. in an Argon NEO 5 case, fan on the Pi 5 fan header): the `cooling_fan` device's hwmon (`/sys/devices/platform/cooling_fan/hwmon/hwmon*/fan1_input`) appears automatically. The firmware stops this fan when the SoC is cool, so `0 rpm (idle)` is normal.
+- **Raspberry Pi 4** without a fan, and other machines with no fan driver: nothing is shown and the CSV columns stay empty.
+- **Laptops**: ThinkPads expose their fans through `thinkpad_acpi`; there `pwm1` reflects the firmware's fan level rather than a true duty cycle (it reads 100% in automatic mode), and the second fan has no pwm of its own.
+
+## Drive health without root
+
+The STORAGE tab's DRIVE HEALTH section, the report and the logger's SSD columns never need root. syswatch never runs `sudo`, `smartctl` or `nvme-cli` for them, never opens `/dev/nvme*` or `/dev/sd*` itself, never loads kernel modules and never triggers a password prompt. It reads:
+
+1. **sysfs, always**: for NVMe, `/sys/class/nvme/nvme*/` (model, firmware) and the controller's hwmon (temperature, its `max`/`crit` thresholds and alarm). For SATA drives, the `drivetemp` hwmon if that module is already loaded — syswatch won't load it.
+2. **UDisks2 over D-Bus, if the service is running**: for NVMe, the `org.freedesktop.UDisks2.NVMe.Controller` properties (critical warning, temperature, power-on hours, last update) and `SmartGetAttributes` (percentage used, available spare and threshold, media errors, data written). For SATA, the `org.freedesktop.UDisks2.Drive.Ata` properties (SMART failing, failing attributes, power-on time, temperature). It's queried with `busctl` (part of systemd) with `--auto-start=no` (UDisks2 is never started just for syswatch), interactive authorization off, and `auth.no_user_interaction = true`. If a call is denied or the service isn't there, syswatch silently keeps the sysfs values. UDisks2 results are cached and refreshed every 5 minutes; the sysfs temperature is live.
+
+**UDisks2 is optional** and only needed for the SSD wear values. It's already installed on most desktop distributions (Ubuntu, Pop!\_OS); on a headless Debian or Raspberry Pi OS Lite install, `sudo apt install udisks2` adds it. Unprivileged users may read the health of their own machine's drives through it, so no extra configuration is needed. SD cards have no wear data to report and always show `no health data`, with or without UDisks2. An NVMe SSD added later (e.g. in a Pi 5's M.2 slot) appears automatically.
+
 ## syswatch-logger
 
-syswatch-logger is a lightweight background process that wakes up every `[logger] interval` seconds (default 120), samples CPU %, RAM %, CPU temperature, root-disk usage, core voltage (Pi only), GPU temperature, storage temperature, and battery charge, and appends one CSV line to `~/.local/share/syswatch/metrics.csv`. Lines older than `[logger] retention_days` (default 30) are trimmed automatically after each write. It also reads `[thresholds]` and appends to the same alert log files syswatch itself uses (see below), so temperature/disk alerting keeps working even when the TUI isn't running.
+syswatch-logger is a lightweight background process that wakes up every `[logger] interval` seconds (default 120), samples CPU %, RAM %, CPU temperature, root-disk usage, core voltage (Pi only), GPU temperature, storage temperature, battery charge, fan speed and SSD wear, and appends one CSV line to `~/.local/share/syswatch/metrics.csv`. Lines older than `[logger] retention_days` (default 30) are trimmed automatically after each write. It also reads `[thresholds]` and appends to the same alert log files syswatch itself uses (see below), so temperature/disk alerting keeps working even when the TUI isn't running.
 
 `install-syswatch.sh` installs and starts syswatch-logger as a systemd service (`syswatch-logger.service`) running as the installed user. The service starts automatically on boot and restarts on failure.
 
 **CSV location:** `~/.local/share/syswatch/metrics.csv`
 
-Example rows (2-minute spacing; columns are timestamp, CPU %, RAM %, CPU temp, disk %, core voltage, GPU temp, storage temp, battery %):
+Example rows (2-minute spacing):
 ```
-2026-06-11T14:35:00,32.1,45.2,56.3,12.4,1.3125,48.0,41.9,89.5
-2026-06-11T14:37:00,34.0,46.1,57.0,12.4,1.3125,47.0,41.9,89.5
+2026-06-11T14:35:00,32.1,45.2,56.3,12.4,1.3125,48.0,41.9,89.5,2467,100,1,0
+2026-06-11T14:37:00,34.0,46.1,57.0,12.4,1.3125,47.0,41.9,89.5,0,0,1,0
 ```
 
-A sensor that isn't available on the running machine logs as an empty field rather than `0`, so the HISTORY tab's charts can tell "no sensor" from "0 degrees" — e.g. on non-Pi hardware the voltage column is always blank, and its chart doesn't appear at all; a desktop or server with no battery leaves the last column blank the same way. Rows written by older versions have fewer columns: pre-1.1.0 rows have five (no voltage), 1.1.x rows have six (+voltage), 1.2.0 rows have eight (+GPU temp, +storage temp), current rows have nine (+battery). All widths remain fully compatible — the HISTORY tab reads them uniformly, so there is no need to delete or migrate an existing `metrics.csv`; older rows simply have no value in the columns that didn't exist yet.
+| # | Column | Notes |
+|---|--------|-------|
+| 1 | timestamp | local time, ISO 8601 |
+| 2 | CPU % | |
+| 3 | RAM % | |
+| 4 | CPU temp | °C |
+| 5 | disk % | root filesystem |
+| 6 | core voltage | V, Raspberry Pi only |
+| 7 | GPU temp | °C |
+| 8 | storage temp | °C |
+| 9 | battery % | |
+| 10 | `fan_rpm` | highest rpm if there are several fans; `0` = fan stopped |
+| 11 | `fan_pwm_pct` | highest PWM duty %, 0–100 |
+| 12 | `ssd_percent_used` | highest NVMe "percentage used" across drives (needs UDisks2) |
+| 13 | `ssd_warning` | `1` if any drive's health is WARNING, `0` if all drives with health data are OK |
+
+A sensor that isn't available on the running machine logs as an empty field rather than `0`, so the HISTORY tab's charts can tell "no sensor" from "0 degrees" — e.g. on non-Pi hardware the voltage column is always blank, and its chart doesn't appear at all; a desktop or server with no battery leaves the battery column blank the same way, a machine without a fan leaves `fan_rpm`/`fan_pwm_pct` blank (a stopped fan logs `0`, which is a real reading), and `ssd_percent_used`/`ssd_warning` are blank when no drive has health data (an SD card, or no UDisks2). Rows written by older versions have fewer columns: pre-1.1.0 rows have five (no voltage), 1.1.x rows have six (+voltage), 1.2.0 rows have eight (+GPU temp, +storage temp), rows from later versions up to 1.4 have nine (+battery), and 1.5.0 rows have thirteen (+fan rpm, +fan duty, +SSD used, +SSD warning). All widths remain fully compatible — the HISTORY tab reads them uniformly, so there is no need to delete or migrate an existing `metrics.csv`; older rows simply have no value in the columns that didn't exist yet.
 
 To run the logger directly (e.g. for testing): `python3 syswatch-logger.py [--interval N] [--config PATH] [--version]`
 
@@ -292,7 +339,7 @@ To run the logger directly (e.g. for testing): `python3 syswatch-logger.py [--in
 
 ## Report mode
 
-`syswatch --report` prints a one-shot snapshot to stdout and exits — no TUI, no background threads. It includes the detected hardware model, uptime, CPU/GPU/storage temperature, the active `[network] scan` mode (and, when it's `"trusted"`, whether the current network is trusted for scanning — i.e. whether this run would actually sweep), and (Raspberry Pi only) core voltage and throttle flags (current and since boot), the state of every watched service (failed units are called out), and disk usage for `/` and the boot partition (if it's a separate mount). Add `--json` for machine-readable output (`scan_mode` and `scan_network_trusted` fields; `scan_network_recognised` is kept as an alias for older scripts). Config problems, if any, are printed to stderr before the report itself.
+`syswatch --report` prints a one-shot snapshot to stdout and exits — no TUI, no background threads. It includes the detected hardware model, uptime, CPU/GPU/storage temperature, the active `[network] scan` mode (and, when it's `"trusted"`, whether the current network is trusted for scanning — i.e. whether this run would actually sweep), and (Raspberry Pi only) core voltage and throttle flags (current and since boot), the state of every watched service (failed units are called out), disk usage for `/` and the boot partition (if it's a separate mount), each fan's speed and duty (no fan lines on a machine without one), and the same per-drive health summary as the STORAGE tab's DRIVE HEALTH section (one line per drive, plus its values). Add `--json` for machine-readable output (`scan_mode` and `scan_network_trusted` fields; `scan_network_recognised` is kept as an alias for older scripts; `fans` and `drives` lists, empty when there are none, with absent values left out of each drive). Config problems, if any, are printed to stderr before the report itself.
 
 This is designed for cron and email digests, e.g. a daily report at 07:00:
 
@@ -400,7 +447,7 @@ python3 -m unittest discover -s tests -t tests
 
 `tests/test_installer.py` runs `install-syswatch.sh` end to end: install, upgrade over a fake old version, keep/replace/delete answers, and uninstall/purge. It needs root, because it creates a throwaway user, and is skipped otherwise. Run it with `sudo python3 -m unittest discover -s tests -t tests -p test_installer.py`. It installs into a scratch directory with a stub `systemctl`, so it doesn't touch the real system. `tests/test_files.py` likewise has root-only tests that attack `sudo syswatch`'s writes with planted symlinks. GitHub Actions runs the whole suite on Python 3.10–3.15, plus the installer tests and `shellcheck`, on every push. CodeQL also scans the code for bugs and security issues on every push and pull request, and once a week; its findings are listed under the repository's Security → Code scanning tab.
 
-It covers config parsing/validation (both the `tomllib` and the Python 3.10 fallback parser), the scan-safety rules (`tests/test_trust.py`: `[t]` never enables scanning, only `[y]` confirms `[s]`, no ping ever leaves an untrusted, changed or unconfirmed network), the known-devices allowlist, sensor parsing (`smartctl`/`nvidia-smi` output, device-mapper root disks), syswatch-logger's trimming and alerts, the collector threads, rendering of every tab at several terminal sizes with both normal and malformed data, and end-to-end runs of `--report`, `--write-default-config`, `--trust-all-devices` and the TUI itself in a pseudo-terminal.
+It covers config parsing/validation (both the `tomllib` and the Python 3.10 fallback parser), the scan-safety rules (`tests/test_trust.py`: `[t]` never enables scanning, only `[y]` confirms `[s]`, no ping ever leaves an untrusted, changed or unconfirmed network), the known-devices allowlist, sensor parsing (`smartctl`/`nvidia-smi` output, device-mapper root disks), fan detection and per-drive health against a simulated `/sys` tree and a fake UDisks2 (`tests/test_fans_drives.py`, `tests/fakehw.py`: idle and unreadable fans, missing pwm, NVMe without UDisks2, UDisks2 denying access), syswatch-logger's trimming and alerts, the collector threads, rendering of every tab at several terminal sizes with both normal and malformed data, and end-to-end runs of `--report`, `--write-default-config`, `--trust-all-devices` and the TUI itself in a pseudo-terminal.
 
 ---
 

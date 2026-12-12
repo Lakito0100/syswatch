@@ -28,6 +28,7 @@ import psutil
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import syswatch_drives as drives
 import syswatch_sensors as sensors
 import syswatch_config
 import syswatch_files
@@ -185,6 +186,11 @@ def main():
             except Exception as e:
                 sensors.note_error("main (psutil.sensors_battery)", e)
                 batt = None
+            # Fans: highest rpm / highest duty %. SSD: highest wear and any
+            # warning across drives (UDisks2, cached inside drives). Each is
+            # an empty field when the machine doesn't have it.
+            fan_rpm, fan_pct = sensors.fan_summary()
+            ssd_used, ssd_warn = drives.health_summary(drives.drive_health())
             ts    = _dt.now().strftime("%Y-%m-%dT%H:%M:%S")
             temp_str  = f"{temp:.1f}" if temp is not None else ""
             # 4 decimals: core voltage moves in ~0.0125V steps, .1f would
@@ -193,8 +199,11 @@ def main():
             gtemp_str = f"{gtemp:.1f}" if gtemp is not None else ""
             stemp_str = f"{stemp:.1f}" if stemp is not None else ""
             batt_str  = f"{batt.percent:.1f}" if batt is not None else ""
+            def opt(v):
+                return "" if v is None else str(v)
             line = (f"{ts},{cpu:.1f},{mem:.1f},{temp_str},{disk:.1f},"
-                     f"{volt_str},{gtemp_str},{stemp_str},{batt_str}\n")
+                     f"{volt_str},{gtemp_str},{stemp_str},{batt_str},"
+                     f"{opt(fan_rpm)},{opt(fan_pct)},{opt(ssd_used)},{opt(ssd_warn)}\n")
             syswatch_files.append(csv_path, line.encode())
             mono = time.monotonic()
             if last_trim is None or mono - last_trim >= _TRIM_INTERVAL:

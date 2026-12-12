@@ -18,7 +18,7 @@ import psutil
 
 import syswatch_files as files
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 
 # ── debug logging ─────────────────────────────────────────────────────────────
 # A shared, dependency-free error-tracking facility used by syswatch.py and
@@ -273,6 +273,107 @@ def cpu_temp():
 
 def cpu_temp_hint():
     return "no sensor — try: sudo apt install lm-sensors && sudo sensors-detect"
+
+
+# ── sysfs helpers / fans ─────────────────────────────────────────────────────
+#
+# Fan speed and drive health are read straight from sysfs, read-only and
+# without root. SYS_ROOT exists so a test can point everything that reads
+# hwmon/nvme/block entries at a fake tree; nothing in syswatch changes it.
+
+SYS_ROOT = "/sys"
+
+
+def _natural_key(path):
+    """Sort hwmon10 after hwmon9 and fan10 after fan9."""
+    return [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", path)]
+
+
+def read_sysfs(path):
+    """Stripped contents of a sysfs attribute, or None if it is absent or
+    can't be read. Absent/unreadable is normal for sysfs (a ThinkPad's fan2
+    or temp8 answers ENXIO when not fitted, attributes may be root-only), so
+    it is never recorded as a collector error."""
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def read_sysfs_int(path):
+    raw = read_sysfs(path)
+    if raw is None:
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        return None
+
+
+def fans():
+    """Every fan the kernel reports through hwmon, as a list of dicts:
+    {"chip", "index", "label", "name", "rpm", "pwm_pct"}.
+
+    Scans /sys/class/hwmon/hwmon*/fan*_input (hwmon numbers are never
+    assumed — they change between boots). "name" is what to show: the
+    driver's fan*_label if it has one, otherwise the fan number, prefixed
+    with the hwmon chip name only where that's needed to tell two fans apart.
+    "pwm_pct" is the matching pwmN (0–255) as a duty percentage, or None
+    when the chip has no pwmN for this fan. 0 rpm is a real reading (the
+    Pi 5 fan stops when cool), not "absent". An empty list means no fan.
+    """
+    found = []
+    for hw in sorted(glob.glob(os.path.join(SYS_ROOT, "class/hwmon/hwmon*")),
+                     key=_natural_key):
+        chip = read_sysfs(os.path.join(hw, "name")) or os.path.basename(hw)
+        for inp in sorted(glob.glob(os.path.join(hw, "fan*_input")), key=_natural_key):
+            m = re.match(r"fan(\d+)_input$", os.path.basename(inp))
+            if not m:
+                continue
+            rpm = read_sysfs_int(inp)
+            if rpm is None or rpm < 0:
+                continue  # not fitted / unreadable: absent
+            idx   = int(m.group(1))
+            label = read_sysfs(os.path.join(hw, f"fan{idx}_label")) or None
+            pwm   = read_sysfs_int(os.path.join(hw, f"pwm{idx}"))
+            pct   = round(pwm / 255 * 100) if pwm is not None and 0 <= pwm <= 255 else None
+            found.append({"chip": chip, "index": idx, "label": label,
+                          "rpm": rpm, "pwm_pct": pct})
+    # Display names: the label, else the fan number when there are several,
+    # else nothing ("FAN"). Fall back to "chip label" where two would clash.
+    names = []
+    for f in found:
+        if f["label"]:
+            names.append(f["label"])
+        elif len(found) > 1:
+            names.append(str(f["index"]))
+        else:
+            names.append("")
+    clashing = {n for n in names if names.count(n) > 1}
+    for i, f in enumerate(found):
+        if names[i] in clashing:
+            names[i] = f"{f['chip']} {names[i] or f['index']}"
+    for f, n in zip(found, names):
+        f["name"] = n
+    return found
+
+
+def fan_summary(fan_list=None):
+    """(highest rpm, highest duty %) across all fans, for the logger CSV and
+    the report; each None when unavailable."""
+    fan_list = fans() if fan_list is None else fan_list
+    rpms = [f["rpm"] for f in fan_list]
+    pcts = [f["pwm_pct"] for f in fan_list if f["pwm_pct"] is not None]
+    return (max(rpms) if rpms else None, max(pcts) if pcts else None)
+
+
+def fan_text(fan):
+    """'2473 rpm', '0 rpm (idle)' — plus ' · 45%' when the duty is known."""
+    text = "0 rpm (idle)" if fan["rpm"] == 0 else f"{fan['rpm']} rpm"
+    if fan.get("pwm_pct") is not None:
+        text += f" · {fan['pwm_pct']}%"
+    return text
 
 
 # ── GPU temperature ──────────────────────────────────────────────────────────
